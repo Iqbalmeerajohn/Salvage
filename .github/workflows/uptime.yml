@@ -1,0 +1,22 @@
+# Checks the live demo twice a day and uses the database, so a free Supabase
+# project is not paused for inactivity. Fails (GitHub then notifies the owner)
+# only when visitors would see a broken page.
+name: live demo check
+on:
+  schedule:
+    - cron: "17 3,15 * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eo pipefail
+          get() { curl -fsS --retry 3 --retry-all-errors --max-time 60 "$1"; }
+          get https://salvage-jjqu.vercel.app/ > /dev/null
+          get https://salvage-backend.vercel.app/metrics > /dev/null
+          get https://salvage-backend.vercel.app/audit/verify | tee audit.json
+          grep -q '"intact":true' audit.json
+          get https://salvage-backend.vercel.app/health | tee health.json
+          grep -q '"db":"postgres"' health.json || echo "::warning::Cloud database unreachable; demo is on fallback data"

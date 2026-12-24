@@ -18,9 +18,15 @@ async function j<T>(path: string, init?: RequestInit): Promise<T> {
     );
   }
   const res = await fetch(`${API}${path}`, { cache: "no-store", ...init });
-  if (!res.ok) throw new Error(`${path} -> ${res.status}`);
+  if (!res.ok) {
+    const detail = await res.json().then((b) => b.detail, () => null);
+    throw new Error(typeof detail === "string" ? detail : `${path} -> ${res.status}`);
+  }
   return res.json();
 }
+
+const post = <T>(path: string, body: object) =>
+  j<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 export const api = {
   health: () => j<any>("/health"),
@@ -30,8 +36,43 @@ export const api = {
   recoveries: () => j<{ recoveries: Recovery[] }>("/recoveries"),
   metrics: () => j<Metrics>("/metrics"),
   auditVerify: () => j<{ intact: boolean; first_broken_seq: number | null }>("/audit/verify"),
-  approve: (id: string) => j<any>(`/recoveries/${id}/approve`, { method: "POST" }),
+  approve: async (id: string, role: Role) => {
+    const { token } = await post<{ token: string }>("/demo/login", { role });
+    return j<any>(`/recoveries/${id}/approve`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+  },
   recovery: (id: string) => j<any>(`/recoveries/${id}`),
+  audit: (limit: number) => j<{ audit: any[] }>(`/audit?limit=${limit}`),
+  replay: (caps: Caps) => post<Replay>("/sandbox/replay", caps),
+  attempt: (body: object) => post<AttemptResult>("/sandbox/attempt", body),
+};
+
+export type Role = "viewer" | "operator" | "owner";
+
+export type Caps = {
+  max_incentive_pct: number;
+  max_incentive_paise: number;
+  incentive_budget_remaining_paise: number;
+  approval_threshold_paise: number;
+};
+
+export type Replay = {
+  payments: number;
+  holdout: number;
+  asked_paise: number;
+  committed_paise: number;
+  budget_left_paise: number;
+  needs_approval: number;
+  overruled: number;
+  plays: Record<string, number>;
+};
+
+export type AttemptResult = {
+  asked_paise: number;
+  granted_paise: number;
+  final_play: string;
+  requires_approval: boolean;
+  vetoed: boolean;
+  reasons: string[];
 };
 
 export type Recovery = {

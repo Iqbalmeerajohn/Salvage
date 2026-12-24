@@ -7,22 +7,44 @@ without a live Razorpay account.
 from __future__ import annotations
 
 import json
+import os
+import threading
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import agent, audit, metrics, outbox
+from . import agent, audit, auth, metrics, outbox, sandbox
 from .config import settings
-from .db import IS_PG, connect, init_db
+from .db import connect, engine, init_db
+from .llm.mock import MockProvider
+from .llm.router import Router
 from .payments.factory import get_gateway
+from .ratelimit import TokenBucket
 from .seed import load
 
 app = FastAPI(title="SALVAGE", version="0.1.0")
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
+
+
+# A person clicking around never notices this; a script flooding writes does.
+_limiter = TokenBucket(capacity=60, refill_per_second=5)
+_limiter_off = os.getenv("SALVAGE_RATE_LIMIT_OFF", "").lower() == "true"  # load tests only
+
+
+@app.middleware("http")
+async def limit_writes(request: Request, call_next):
+    # Razorpay's webhooks are exempt: dropping one would lose a real failure.
+    if not _limiter_off and request.method == "POST" and not request.url.path.startswith("/webhook/"):
+        caller = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        caller = caller or (request.client.host if request.client else "unknown")
+        if not _limiter.allow(caller):
+            return JSONResponse(status_code=429, content={"detail": "too many requests, slow down"},
+                                headers={"Retry-After": "1", "Access-Control-Allow-Origin": "*"})
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -38,8 +60,6 @@ async def cors_safe_errors(request: Request, call_next):
     try:
         return await call_next(request)
     except Exception as exc:  # noqa: BLE001 - deliberately broad; we re-surface it
-        import os
-
         body = {"detail": "internal server error"}
         # Opt-in detail for debugging; off by default so a public deployment does
         # not leak internal errors or stack traces. Set SALVAGE_DEBUG_ERRORS=true.
@@ -47,7 +67,7 @@ async def cors_safe_errors(request: Request, call_next):
             import traceback
 
             body["error"] = f"{type(exc).__name__}: {exc}"
-            body["db"] = "postgres" if IS_PG else "sqlite"
+            body["db"] = engine()
             body["trace"] = traceback.format_exc()[-1400:]
         return JSONResponse(status_code=500, content=body,
                             headers={"Access-Control-Allow-Origin": "*"})
@@ -57,37 +77,50 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-_ready = False
+_ready: str | bool = False  # the engine that has been bootstrapped
+_boot_lock = threading.Lock()
 
 
 def _db():
     """Return a ready connection. Idempotently bootstraps the schema and seeds
     synthetic data on first use, so the app works no matter how it is launched
     (uvicorn lifespan, in-process test client, or a fresh process)."""
-    global _ready
-    if not _ready:
-        init_db()
-        conn = connect()
-        try:
-            # Seed if EITHER table is empty, so a partially-seeded cloud database
-            # heals itself. load() upserts by primary key (idempotent) and falls
-            # back to in-process synth generation when data/*.json isn't shipped
-            # (e.g. a backend-only cloud build), so this works everywhere.
-            n_cust = conn.execute("SELECT COUNT(*) AS c FROM customers").fetchone()["c"]
-            n_pay = conn.execute("SELECT COUNT(*) AS c FROM payments").fetchone()["c"]
-            if n_cust == 0 or n_pay == 0:
-                load(conn)
-        finally:
-            conn.close()
-        # In single-service cloud deploys, drain the outbox in-process.
-        import os
-
-        if os.getenv("RUN_WORKER", "").lower() in ("1", "true", "yes"):
-            from .worker import start_background
-
-            start_background()
-        _ready = True
+    conn = connect()
+    if _ready == engine():
+        return conn
+    conn.close()
+    # The dashboard fires several reads at once; only one may bootstrap.
+    with _boot_lock:
+        if _ready != engine():
+            _bootstrap()
     return connect()
+
+
+def _bootstrap() -> None:
+    global _ready
+    init_db()
+    conn = connect()
+    try:
+        # Seed if EITHER table is empty, so a partially-seeded cloud database
+        # heals itself. load() upserts by primary key (idempotent) and falls
+        # back to in-process synth generation when data/*.json isn't shipped
+        # (e.g. a backend-only cloud build), so this works everywhere.
+        n_cust = conn.execute("SELECT COUNT(*) AS c FROM customers").fetchone()["c"]
+        n_pay = conn.execute("SELECT COUNT(*) AS c FROM payments").fetchone()["c"]
+        if n_cust == 0 or n_pay == 0:
+            load(conn)
+        # Demo fallback instances start empty and share no disk, so each one
+        # rebuilds the same deterministic run instead of showing a blank page.
+        if engine() == "sqlite_demo":
+            _process_batch(conn, limit=1000)
+    finally:
+        conn.close()
+    # In single-service cloud deploys, drain the outbox in-process.
+    if os.getenv("RUN_WORKER", "").lower() in ("1", "true", "yes"):
+        from .worker import start_background
+
+        start_background()
+    _ready = engine()
 
 
 @app.get("/health")
@@ -99,7 +132,7 @@ def health() -> dict:
             "llm": "gemini" if settings.gemini_enabled else ("local" if settings.local_enabled else "mock"),
             "webhook_signature": settings.require_webhook_signature or bool(settings.razorpay_webhook_secret),
             # Which storage engine is live. No credentials are exposed.
-            "db": "postgres" if IS_PG else "sqlite",
+            "db": engine(),
         },
     }
 
@@ -178,6 +211,11 @@ def _extract_payment(conn, payload):
 
 # ---- Demo drivers ----------------------------------------------------------
 
+@app.post("/demo/login")
+def demo_login(role: auth.Role = Body(embed=True)) -> dict:
+    return {"role": role.value, "token": auth.demo_login(role)}
+
+
 @app.post("/demo/simulate-failure/{payment_id}")
 def simulate_failure(payment_id: str) -> dict:
     """Run a SINGLE failed payment through the live configured provider (Gemini
@@ -208,42 +246,44 @@ def run_batch(limit: int = 12) -> dict:
     payments and returns progress, so it always finishes within the serverless
     time limit even against a remote database. Call repeatedly (or let the UI
     poll) until `remaining` is 0."""
-    from .llm.mock import MockProvider
-    from .llm.router import Router
-
-    mock_router = Router(providers=[MockProvider()])
     conn = _db()
     try:
-        total_failed = conn.execute(
-            "SELECT COUNT(*) AS c FROM payments WHERE status='failed'"
-        ).fetchone()["c"]
-        todo = conn.execute(
-            "SELECT p.* FROM payments p WHERE p.status='failed' "
-            "AND NOT EXISTS (SELECT 1 FROM recoveries r WHERE r.id = 'evt_' || p.id) "
-            "ORDER BY p.id LIMIT ?",
-            (limit,),
-        ).fetchall()
-        for p in todo:
-            event_id = f"evt_{p['id']}"
-            conn.execute(
-                "INSERT OR IGNORE INTO events (event_id, kind, payload_json, received_at) VALUES (?,?,?,?)",
-                (event_id, "payment.failed", json.dumps({"payment_id": p["id"]}), _now()),
-            )
-            agent.process_failed_payment(conn, event_id, p, router=mock_router)
-        executed = outbox.run_once(conn, get_gateway(), limit=20)
-        remaining = conn.execute(
-            "SELECT COUNT(*) AS c FROM payments p WHERE p.status='failed' "
-            "AND NOT EXISTS (SELECT 1 FROM recoveries r WHERE r.id = 'evt_' || p.id)"
-        ).fetchone()["c"]
-        return {
-            "processed_this_call": len(todo),
-            "executed": executed,
-            "remaining": remaining,
-            "total_failed": total_failed,
-            "metrics": metrics.compute(conn),
-        }
+        return _process_batch(conn, limit)
     finally:
         conn.close()
+
+
+def _process_batch(conn, limit: int) -> dict:
+    mock_router = Router(providers=[MockProvider()])
+    total_failed = conn.execute(
+        "SELECT COUNT(*) AS c FROM payments WHERE status='failed'"
+    ).fetchone()["c"]
+    todo = conn.execute(
+        "SELECT p.* FROM payments p WHERE p.status='failed' "
+        "AND NOT EXISTS (SELECT 1 FROM recoveries r WHERE r.id = 'evt_' || p.id) "
+        # Newest first: the freshest failures get first call on the budget.
+        "ORDER BY p.created_at DESC, p.id LIMIT ?",
+        (limit,),
+    ).fetchall()
+    for p in todo:
+        event_id = f"evt_{p['id']}"
+        conn.execute(
+            "INSERT OR IGNORE INTO events (event_id, kind, payload_json, received_at) VALUES (?,?,?,?)",
+            (event_id, "payment.failed", json.dumps({"payment_id": p["id"]}), _now()),
+        )
+        agent.process_failed_payment(conn, event_id, p, router=mock_router)
+    executed = outbox.run_once(conn, get_gateway(), limit=max(20, limit))
+    remaining = conn.execute(
+        "SELECT COUNT(*) AS c FROM payments p WHERE p.status='failed' "
+        "AND NOT EXISTS (SELECT 1 FROM recoveries r WHERE r.id = 'evt_' || p.id)"
+    ).fetchone()["c"]
+    return {
+        "processed_this_call": len(todo),
+        "executed": executed,
+        "remaining": remaining,
+        "total_failed": total_failed,
+        "metrics": metrics.compute(conn),
+    }
 
 
 @app.post("/worker/run-once")
@@ -251,6 +291,22 @@ def worker_run_once() -> dict:
     conn = _db()
     try:
         return {"executed": outbox.run_once(conn, get_gateway())}
+    finally:
+        conn.close()
+
+
+# ---- Hands-on policy sandbox (decides, never acts) --------------------------
+
+@app.post("/sandbox/attempt")
+def sandbox_attempt(attempt: sandbox.Attempt) -> dict:
+    return sandbox.attempt(attempt)
+
+
+@app.post("/sandbox/replay")
+def sandbox_replay(caps: sandbox.Caps) -> dict:
+    conn = _db()
+    try:
+        return sandbox.replay(conn, caps)
     finally:
         conn.close()
 
@@ -296,10 +352,14 @@ def get_recovery(recovery_id: str) -> dict:
 
 
 @app.post("/recoveries/{recovery_id}/approve")
-def approve(recovery_id: str) -> dict:
+def approve(recovery_id: str, role: auth.Role = Depends(auth.current_role)) -> dict:
     conn = _db()
     try:
-        rec = agent.approve(conn, recovery_id)
+        held = conn.execute("SELECT incentive_paise FROM recoveries WHERE id=?", (recovery_id,)).fetchone()
+        if held is None:
+            raise HTTPException(status_code=404, detail="not found")
+        auth.check_can_approve(role, held["incentive_paise"])
+        rec = agent.approve(conn, recovery_id, approved_by=role.value)
         outbox.run_once(conn, get_gateway())
         return {"recovery": rec}
     finally:

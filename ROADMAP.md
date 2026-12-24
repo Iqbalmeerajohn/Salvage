@@ -9,7 +9,7 @@ This is what more time buys — and it changes the *evidence*, not the architect
 - Exactly-once execution, hash-chained audit, HMAC webhook verification.
 - Synthetic dataset, 20% real holdout, incremental-lift dashboard.
 - Gemini / local / mock provider chain; mock + Razorpay-test gateways.
-- 27 tests incl. ~20k-input property proofs and crash-safety.
+- 27 tests at submission time, incl. ~20k-input property proofs and crash-safety.
 
 ## v0.2 — real evidence (the honest fix for the one weakness)
 

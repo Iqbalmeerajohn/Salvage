@@ -45,6 +45,30 @@ DATABASE_URL = (
 )
 IS_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 
+# Set once Postgres proves unreachable and we are allowed to serve demo data.
+# Sticky for the life of the process: flipping engines mid-session would split
+# one audit chain across two databases.
+_demo_fallback = False
+
+
+def engine() -> str:
+    """The storage actually in use, as shown to the user."""
+    if not IS_PG:
+        return "sqlite"
+    return "sqlite_demo" if _demo_fallback else "postgres"
+
+
+def _use_demo_fallback(exc: Exception) -> None:
+    """Serve seeded demo data when the cloud database is down, or re-raise.
+
+    Only ever allowed while the gateway is the mock. Once real Razorpay keys are
+    configured, losing the database means losing the idempotency keys and the
+    audit trail, so the only safe answer is to stop."""
+    global _demo_fallback
+    if settings.use_real_gateway:
+        raise exc
+    _demo_fallback = True
+
 _SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS events (
     event_id     TEXT PRIMARY KEY,
@@ -129,13 +153,10 @@ _SCHEMA_PG = _SCHEMA_SQLITE.replace(
     "seq         INTEGER PRIMARY KEY AUTOINCREMENT", "seq         BIGSERIAL PRIMARY KEY"
 )
 
-SCHEMA = _SCHEMA_PG if IS_PG else _SCHEMA_SQLITE
-
-
-def _translate(sql: str) -> str:
+def _translate(sql: str, is_pg: bool) -> str:
     """Rewrite SQLite-flavoured SQL for Postgres, so every call site stays plain
     SQLite SQL. Handles the two upsert idioms and both placeholder styles."""
-    if not IS_PG:
+    if not is_pg:
         return sql
 
     m_ignore = re.match(r"\s*INSERT\s+OR\s+IGNORE\s+INTO\s+(\w+)\s*\(([^)]*)\)", sql, re.I)
@@ -180,7 +201,7 @@ class Conn:
         self.is_pg = is_pg
 
     def execute(self, sql: str, params=()):
-        sql = _translate(sql)
+        sql = _translate(sql, self.is_pg)
         if self.is_pg:
             cur = self._raw.cursor()
             cur.execute(sql, params)
@@ -188,7 +209,7 @@ class Conn:
         return _Cursor(self._raw.execute(sql, params))
 
     def executemany(self, sql: str, seq):
-        sql = _translate(sql)
+        sql = _translate(sql, self.is_pg)
         if self.is_pg:
             cur = self._raw.cursor()
             cur.executemany(sql, list(seq))
@@ -224,44 +245,50 @@ def _ipv4_hostaddr(host: str, port: int) -> str | None:
     return infos[0][4][0] if infos else None
 
 
+def _connect_pg() -> Conn:
+    from urllib.parse import urlparse
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    # Pre-resolve the host to IPv4 and pass hostaddr, bypassing psycopg3's
+    # internal resolver (which raises EBUSY on Vercel). host= is kept for TLS
+    # SNI / certificate verification.
+    parsed = urlparse(DATABASE_URL)
+    kwargs: dict = {}
+    if parsed.hostname:
+        ipv4 = _ipv4_hostaddr(parsed.hostname, parsed.port or 5432)
+        if ipv4:
+            kwargs["hostaddr"] = ipv4
+        elif os.getenv("VERCEL"):
+            # No IPv4 for this host on an IPv4-only runtime -> it will never
+            # connect. Fail with an actionable message instead of EBUSY.
+            raise RuntimeError(
+                f"DATABASE_URL host '{parsed.hostname}' has no IPv4 address. "
+                "On Vercel use the Supabase Transaction pooler connection "
+                "string (host *.pooler.supabase.com, port 6543)."
+            )
+
+    # prepare_threshold=None disables server-side prepared statements, which
+    # keeps us compatible with pgbouncer transaction-pooler URLs.
+    raw = psycopg.connect(
+        DATABASE_URL, autocommit=True, row_factory=dict_row,
+        prepare_threshold=None, connect_timeout=5, **kwargs,
+    )
+    return Conn(raw, True)
+
+
 def connect(db_path: str | None = None) -> Conn:
-    if IS_PG:
-        from urllib.parse import urlparse
-
-        import psycopg
-        from psycopg.rows import dict_row
-
-        # Pre-resolve the host to IPv4 and pass hostaddr, bypassing psycopg3's
-        # internal resolver (which raises EBUSY on Vercel). host= is kept for TLS
-        # SNI / certificate verification.
-        parsed = urlparse(DATABASE_URL)
-        kwargs: dict = {}
-        if parsed.hostname:
-            ipv4 = _ipv4_hostaddr(parsed.hostname, parsed.port or 5432)
-            if ipv4:
-                kwargs["hostaddr"] = ipv4
-            elif os.getenv("VERCEL"):
-                # No IPv4 for this host on an IPv4-only runtime -> it will never
-                # connect. Fail with an actionable message instead of EBUSY.
-                raise RuntimeError(
-                    f"DATABASE_URL host '{parsed.hostname}' has no IPv4 address. "
-                    "On Vercel use the Supabase Transaction pooler connection "
-                    "string (host *.pooler.supabase.com, port 6543)."
-                )
-
-        # prepare_threshold=None disables server-side prepared statements, which
-        # keeps us compatible with pgbouncer transaction-pooler URLs.
-        raw = psycopg.connect(
-            DATABASE_URL, autocommit=True, row_factory=dict_row,
-            prepare_threshold=None, **kwargs,
-        )
-        return Conn(raw, True)
+    if IS_PG and not _demo_fallback:
+        try:
+            return _connect_pg()
+        except Exception as exc:  # noqa: BLE001 - any failure to reach the DB
+            _use_demo_fallback(exc)
 
     path = db_path or settings.db_path
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     raw = sqlite3.connect(path, timeout=15, isolation_level=None)
     raw.row_factory = sqlite3.Row
-    raw.execute("PRAGMA journal_mode=WAL;")
     raw.execute("PRAGMA busy_timeout=8000;")
     return Conn(raw, False)
 
@@ -269,6 +296,10 @@ def connect(db_path: str | None = None) -> Conn:
 def init_db(db_path: str | None = None) -> None:
     conn = connect(db_path)
     try:
-        conn.executescript(SCHEMA)
+        if not conn.is_pg:
+            # Stored in the file, so once is enough. Doing it per connection fails
+            # with "database is locked" (no busy wait) when requests arrive together.
+            conn.execute("PRAGMA journal_mode=WAL;")
+        conn.executescript(_SCHEMA_PG if conn.is_pg else _SCHEMA_SQLITE)
     finally:
         conn.close()

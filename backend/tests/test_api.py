@@ -37,7 +37,10 @@ def test_approval_flow(client):
     waiting = [r for r in recs if r["status"] == "awaiting_approval"]
     assert waiting, "expected at least one recovery needing approval"
     rid = waiting[0]["id"]
-    out = client.post(f"/recoveries/{rid}/approve").json()
+    out = client.post(
+        f"/recoveries/{rid}/approve",
+        headers={"Authorization": "Bearer " + client.post("/demo/login", json={"role": "owner"}).json()["token"]},
+    ).json()
     assert out["recovery"]["status"] in ("executing", "executed")
     # after approval + worker drain, an execution/link should exist
     detail = client.get(f"/recoveries/{rid}").json()

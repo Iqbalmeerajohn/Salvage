@@ -99,3 +99,36 @@ diagram — it's a logged, reproduced incident.
 
 ---
 
+## 5 — The budget cap that only capped one payment at a time
+
+**Symptom.** While building the "you are the merchant" sliders, the simulator and the
+live loop disagreed about how much a batch spends. The live loop had committed
+Rs 5,201 against a Rs 5,000 campaign budget.
+
+**Root cause.** The policy function was right, and its property tests proved it. The
+caller was wrong: it handed every payment a fresh policy with the full budget, so
+"remaining budget" never went down.
+
+**Fix.** The loop now subtracts everything already committed, including incentives
+still waiting for approval, before each decision. A regression test failed first
+(520,109 paise against a 15,000 cap), then passed.
+
+**What it changed.** A proof about a function says nothing about its inputs. The new
+test runs the whole batch and checks the total.
+
+---
+
+## 6 — The live demo died with its database
+
+**Symptom.** Every data page of the public demo returned a 500, while `/health` said "ok".
+
+**Root cause.** The app connected to its cloud database on every request and had no
+answer for that failing. `/health` never touched the database, so it stayed green.
+
+**Fix.** If the database is unreachable the demo now serves seeded local data and says
+so in a banner. With real payment keys configured it does the opposite and refuses to
+run, because the database holds the duplicate-payment protection.
+
+**What it changed.** Testing that fix in a real browser exposed one more bug: parallel
+requests on a cold start could fail with "database is locked", because each new
+connection changed SQLite's journal mode. It is now set once, at creation.

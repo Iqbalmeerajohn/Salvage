@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from . import audit, outbox
@@ -37,6 +38,18 @@ def _in_control_group(customer_id: str) -> bool:
     control/treatment split is stable and honest across runs."""
     h = int(hashlib.sha256(customer_id.encode("utf-8")).hexdigest()[:8], 16)
     return (h % CONTROL_GROUP_RATE) == 0
+
+
+def _budget_left(conn: sqlite3.Connection, budget_paise: int) -> int:
+    """Campaign budget minus everything already committed, including incentives
+    still waiting for approval (approving them later must not overspend)."""
+    # ponytail: read-then-insert, so two simultaneous webhooks could both see the
+    # same headroom. Take a per-merchant lock here before running parallel writers.
+    row = conn.execute(
+        "SELECT COALESCE(SUM(incentive_paise), 0) AS c FROM recoveries "
+        "WHERE status IN ('executing', 'executed', 'awaiting_approval')"
+    ).fetchone()
+    return max(0, budget_paise - int(row["c"]))
 
 
 def _customer_state(row: sqlite3.Row) -> CustomerState:
@@ -61,7 +74,7 @@ def process_failed_payment(
     """Run the decision loop for one failed payment. Idempotent on event_id:
     if a recovery already exists for this event, return it unchanged."""
     router = router or Router()
-    policy = policy or MerchantPolicy()
+    policy = policy or MerchantPolicy()  # its budget is the whole campaign's
 
     existing = conn.execute("SELECT * FROM recoveries WHERE id=?", (event_id,)).fetchone()
     if existing is not None:
@@ -103,6 +116,8 @@ def process_failed_payment(
         proposed_play=diagnosis.proposed_play,
         proposed_incentive_pct=diagnosis.proposed_incentive_pct,
     )
+    policy = replace(policy, incentive_budget_remaining_paise=_budget_left(
+        conn, policy.incentive_budget_remaining_paise))
     d = decide(_customer_state(customer), policy, ctx)
     audit.append(conn, "POLICY", {
         "final_play": d.final_play.value, "incentive_paise": d.incentive_paise,
@@ -146,7 +161,7 @@ def process_failed_payment(
     return dict(conn.execute("SELECT * FROM recoveries WHERE id=?", (event_id,)).fetchone())
 
 
-def approve(conn: sqlite3.Connection, recovery_id: str) -> dict:
+def approve(conn: sqlite3.Connection, recovery_id: str, approved_by: str = "merchant") -> dict:
     """Merchant approves a held recovery -> enqueue execution."""
     rec = conn.execute("SELECT * FROM recoveries WHERE id=?", (recovery_id,)).fetchone()
     if rec is None:
@@ -156,5 +171,5 @@ def approve(conn: sqlite3.Connection, recovery_id: str) -> dict:
     payable = max(0, rec["amount_paise"] - rec["incentive_paise"])
     conn.execute("UPDATE recoveries SET status='executing' WHERE id=?", (recovery_id,))
     outbox.enqueue(conn, recovery_id=recovery_id, amount_paise=payable)
-    audit.append(conn, "APPROVED", {"payable_paise": payable}, recovery_id=recovery_id)
+    audit.append(conn, "APPROVED", {"payable_paise": payable, "approved_by": approved_by}, recovery_id=recovery_id)
     return dict(conn.execute("SELECT * FROM recoveries WHERE id=?", (recovery_id,)).fetchone())

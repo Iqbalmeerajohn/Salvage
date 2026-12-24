@@ -9,6 +9,10 @@
 > every rupee; every action is idempotent, bounded, human-approvable, and written
 > to a hash-chained audit log.
 
+**Try it:** [salvage-jjqu.vercel.app](https://salvage-jjqu.vercel.app) — follow one
+payment step by step, set the limits yourself, play a rogue AI, or try to edit the
+audit log. New here? Read the [60-second explanation](docs/EXPLAIN.md).
+
 Runs **fully offline, ₹0**, no accounts required. Add free API keys to upgrade
 individual layers to live — with zero code changes.
 
@@ -81,13 +85,32 @@ Open **http://localhost:3000** and click **Run recovery batch**.
 ## Run the tests (the proof)
 ```bash
 cd backend
-python -m pytest            # 27 tests: property, exactly-once, audit, loop
+python -m pytest            # property, exactly-once, audit, loop, roles, outages
 ```
 What they prove:
 - **~20,000 randomized inputs** can't make the policy engine exceed any cap.
 - **Process death mid-execution yields exactly one payment link** (never zero, never two).
 - **Tampering with any past audit row is detected** by the hash chain.
 - The three hero cases (refuse / recover / switch-rail) decide correctly.
+- **The campaign budget is spent once**, across the whole batch, not per payment.
+- **Roles are enforced on the server**: viewers can't approve, operators stop at ₹150,
+  forged or expired tokens are refused.
+- **A dead cloud database** switches the demo to labelled local data, but with real
+  payment keys configured the same outage **stops** the system instead.
+
+## Measured
+
+`python scripts/load_test.py` against one uvicorn process, SQLite, on a Windows
+laptop that was also running other work. Two runs, 5 seconds per level:
+
+| Clients | Read `/metrics` rps | Read p95 | Decide `/sandbox/attempt` rps | Decide p95 |
+|---|---|---|---|---|
+| 1 | 47–72 | 22–30 ms | 73–106 | 14–19 ms |
+| 4 | 91–141 | 50–70 ms | 108–134 | 50–59 ms |
+| 32 | 37–65 | 0.6–2.2 s | 46–99 | 0.4–1.7 s |
+
+One process is saturated at about 4 concurrent clients. Past that, more clients only
+buy more latency. No request failed at any level.
 
 ## Upgrade to live (optional, still free)
 
@@ -107,6 +130,9 @@ which mode is live, and the audit log never claims a mock result was a real mode
 backend/
   salvage/
     enums.py        fixed vocabulary the LLM may emit
+    auth.py         signed role tokens: viewer / operator / owner
+    ratelimit.py    token-bucket limiter for public writes
+    sandbox.py      the merchant and rogue-AI playgrounds (decide, never act)
     policy.py       ⭐ pure function — owns every rupee
     agent.py        the 9-stage loop orchestrator
     outbox.py       exactly-once execution worker
@@ -134,6 +160,10 @@ FAILURES.md         what broke, and how we got out
   loop, but whether a customer actually pays is modelled by `outcomes.py` (fully
   visible, seeded). The dashboard banners this. Real conversion data is v0.2.
 - **Single merchant, hand-written response model.** By design for a bounded build.
-- **No load testing above ~50 rps.** Stated, not hidden.
+- **Small-scale load testing only** (one process, one laptop). See [Measured](#measured).
+- **Demo sign-in hands out any role** so visitors can feel the difference. It switches
+  off when real payment keys are configured.
+- **The budget check is not locked across parallel writers.** Fine for one worker; add a
+  per-merchant lock before running several.
 
 Each limitation has a plan in [ROADMAP.md](ROADMAP.md).
