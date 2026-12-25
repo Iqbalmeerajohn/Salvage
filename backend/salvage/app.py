@@ -125,6 +125,7 @@ def _bootstrap() -> None:
 
 @app.get("/health")
 def health() -> dict:
+    connect().close()  # engine() only knows the database is down after an attempt
     return {
         "status": "ok",
         "mode": {
