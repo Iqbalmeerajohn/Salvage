@@ -70,6 +70,11 @@ def test_demo_survives_a_dead_database_and_says_so(dead_postgres):
     assert len(ids) == len(set(ids)) > 50
 
 
+def test_health_checks_the_database_before_naming_it(dead_postgres):
+    """Regression: a fresh server said "postgres" until its first real query failed."""
+    assert dead_postgres.get("/health").json()["mode"]["db"] == "sqlite_demo"
+
+
 def test_real_money_mode_fails_closed(dead_postgres):
     prev = settings.razorpay_key_id, settings.razorpay_key_secret
     object.__setattr__(settings, "razorpay_key_id", "rzp_test_placeholder")
