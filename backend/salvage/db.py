@@ -153,6 +153,25 @@ _SCHEMA_PG = _SCHEMA_SQLITE.replace(
     "seq         INTEGER PRIMARY KEY AUTOINCREMENT", "seq         BIGSERIAL PRIMARY KEY"
 )
 
+# Supabase serves every public table over its own web API, so without row level
+# security anyone holding the project's public key can read and change them. With
+# it on and no policies, only the owner gets in, and the owner is this backend.
+# Skips tables that already have it: ALTER TABLE locks the table.
+_TABLES = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", _SCHEMA_SQLITE)
+_SCHEMA_PG += f"""
+DO $$
+DECLARE t regclass;
+BEGIN
+    FOR t IN
+        SELECT oid::regclass FROM pg_class
+        WHERE relnamespace = current_schema()::regnamespace AND NOT relrowsecurity
+          AND relname IN ({", ".join(f"'{name}'" for name in _TABLES)})
+    LOOP
+        EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', t);
+    END LOOP;
+END $$;
+"""
+
 def _translate(sql: str, is_pg: bool) -> str:
     """Rewrite SQLite-flavoured SQL for Postgres, so every call site stays plain
     SQLite SQL. Handles the two upsert idioms and both placeholder styles."""
